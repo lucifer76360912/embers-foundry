@@ -182,6 +182,12 @@ header {
   padding: 0 calc(30 * var(--u)) 0 calc(26 * var(--u));
 }
 
+.stage.menu-open header .nav-links {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .25s;
+}
+
 .logo {
   display: inline-flex;
   align-items: center;
@@ -633,12 +639,14 @@ header {
   position: fixed;
   inset: 0;
   z-index: 7;
-  background: rgba(18, 17, 16, .95);
+  background: rgba(18, 17, 16, .96);
   backdrop-filter: blur(12px);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: calc(110 * var(--u)) calc(96 * var(--u)) calc(64 * var(--u));
+  padding: calc(104 * var(--u)) calc(96 * var(--u)) calc(56 * var(--u));
+  overflow-y: auto;
+  overscroll-behavior: contain;
   opacity: 0;
   pointer-events: none;
   transition: opacity .45s cubic-bezier(.33, 1, .68, 1);
@@ -1066,15 +1074,24 @@ header {
 
   .menu-drawer {
     flex-direction: column;
-    justify-content: center;
+    justify-content: flex-start;
     align-items: flex-start;
-    padding: 96px 22px 32px;
-    gap: 24px;
+    padding: 108px 22px 28px;
+    gap: 20px;
+  }
+
+  .drawer-list {
+    gap: 8px;
+  }
+
+  .drawer-title {
+    font-size: clamp(22px, 5vw, 34px);
+    line-height: 1.15;
   }
 
   .drawer-side {
     width: 100%;
-    max-width: 360px;
+    max-width: 420px;
   }
 
   .drawer-preview {
@@ -1511,7 +1528,7 @@ header {
   <!-- Film Modal -->
   <div class="film-modal" role="dialog" aria-modal="true" aria-label="Embers Foundry film" aria-hidden="true">
     <div class="film-frame">
-      <video id="film-video" playsinline muted preload="metadata" crossorigin="anonymous" src="https://d8j0ntlcm91z4.cloudfront.net/user_38xzZboKViGWJOttwIXH07lWA1P/hf_20261123_061238_19527355-b1cd-46dc-b72e-6eb7e0efd788.mp4"></video>
+      <video id="film-video" playsinline muted preload="none"></video>
     </div>
     <div class="film-bar">
       <div class="film-controls">
@@ -1670,7 +1687,7 @@ header {
         const c = document.createElement('canvas');
         c.width = w;
         c.height = h;
-        const ctx = c.getContext('2d');
+        const ctx = c.getContext('2d', { willReadFrequently: true });
         ctx.drawImage(img, 0, 0, w, h);
         const imgData = ctx.getImageData(0, 0, w, h);
         const data = imgData.data;
@@ -1709,7 +1726,7 @@ header {
   });
 
   // ---------------------------------------------------------------------------
-  // 6. Multi-Clip Camera Frame Cache (5 AI-generated MP4 transitions) + Fallback
+  // 6. Multi-Clip Camera Frame Cache (Parallel Worker VideoDecoder + ImageBitmap)
   // ---------------------------------------------------------------------------
   const CLIP_SOURCES = [
     { url: VIDEO_URL, cors: 'cors', label: '01 / 05 · Courtyard' },
@@ -1719,259 +1736,292 @@ header {
     { url: './assets/transition-4-5.mp4', cors: 'same-origin', label: '05 / 05 · Ashes' }
   ];
 
+  const isCompactDevice = window.innerWidth <= 820 || (navigator.deviceMemory && navigator.deviceMemory <= 4);
+  const STRIDE_STEP = 4;
+
   const clips = CLIP_SOURCES.map((src, idx) => ({
     idx,
     url: src.url,
     cors: src.cors,
     label: src.label,
-    frames: [],
+    totalFrames: 0,
+    bitmaps: new Map(), // frameIdx -> ImageBitmap (pre-decoded!)
+    fullDecoded: false,
+    strideDecoded: false,
+    fetched: false,
+    mp4Url: null,
     loading: null,
+    upgrading: null,
     ready: false
   }));
 
-  const bitmaps = new Map(); // "clipIdx:frameIdx" -> ImageBitmap
-  let inFlight = 0;
-  let lastClipKey = '0:0';
-  let lastClipIdx = 0;
-  let lastTargetIdx = 0;
   let camRaf = 0;
   let camTimer = 0;
 
   function clipReady(clipIdx) {
     const c = clips[clipIdx];
-    return Boolean(c && c.frames.length > 20);
+    return Boolean(c && c.bitmaps.size > 15);
   }
 
   function chainReady(segs) {
     return segs.length > 0 && segs.every((idx) => clipReady(idx));
   }
 
-  function parseMP4(buffer) {
-    const dv = new DataView(buffer);
-    const bytes = new Uint8Array(buffer);
+  // Inline Web Worker: fetches MP4, parses moov/samples, decodes H.264 directly to
+  // Transferable ImageBitmap frames (zero JPEG re-encode, zero main-thread blocking).
+  const WORKER_CODE = `
+    const rawCache = new Map();
 
-    function readStr(off, len) {
-      let s = '';
-      for (let i = 0; i < len; i++) s += String.fromCharCode(bytes[off + i]);
-      return s;
-    }
+    function parseMP4(buffer) {
+      const dv = new DataView(buffer);
+      const bytes = new Uint8Array(buffer);
 
-    function iterBoxes(start, end, cb) {
-      let pos = start;
-      while (pos + 8 <= end) {
-        let size = dv.getUint32(pos);
-        const type = readStr(pos + 4, 4);
-        let hdr = 8;
-        if (size === 1) {
-          if (pos + 16 > end) break;
-          size = Number(dv.getBigUint64(pos + 8));
-          hdr = 16;
-        } else if (size === 0) {
-          size = end - pos;
-        }
-        if (size < hdr || pos + size > end) break;
-        cb(type, pos + hdr, pos + size, pos);
-        pos += size;
+      function readStr(off, len) {
+        let s = '';
+        for (let i = 0; i < len; i++) s += String.fromCharCode(bytes[off + i]);
+        return s;
       }
+
+      function iterBoxes(start, end, cb) {
+        let pos = start;
+        while (pos + 8 <= end) {
+          let size = dv.getUint32(pos);
+          const type = readStr(pos + 4, 4);
+          let hdr = 8;
+          if (size === 1) {
+            if (pos + 16 > end) break;
+            size = Number(dv.getBigUint64(pos + 8));
+            hdr = 16;
+          } else if (size === 0) {
+            size = end - pos;
+          }
+          if (size < hdr || pos + size > end) break;
+          cb(type, pos + hdr, pos + size, pos);
+          pos += size;
+        }
+      }
+
+      let moovStart = 0, moovEnd = 0;
+      iterBoxes(0, buffer.byteLength, (type, s, e) => {
+        if (type === 'moov') { moovStart = s; moovEnd = e; }
+      });
+      if (!moovEnd) throw new Error('No moov box');
+
+      let result = null;
+      iterBoxes(moovStart, moovEnd, (type, ts, te) => {
+        if (type !== 'trak' || result) return;
+        let timescale = 1000;
+        let avcC = null;
+        let codec = '';
+        let stts = [];
+        let ctts = [];
+        let stsz = [];
+        let stszUniform = 0;
+        let sampleCount = 0;
+        let stsc = [];
+        let chunkOffsets = [];
+        let keyframes = null;
+
+        function walk(s, e) {
+          iterBoxes(s, e, (bt, bs, be) => {
+            if (bt === 'mdia' || bt === 'minf' || bt === 'stbl') {
+              walk(bs, be);
+            } else if (bt === 'mdhd') {
+              const ver = bytes[bs];
+              timescale = ver === 1 ? dv.getUint32(bs + 20) : dv.getUint32(bs + 12);
+            } else if (bt === 'stsd') {
+              iterBoxes(bs + 8, be, (et, es, ee) => {
+                if (et === 'avc1' || et === 'avc3') {
+                  iterBoxes(es + 78, ee, (ct, cs, ce) => {
+                    if (ct === 'avcC') {
+                      avcC = bytes.slice(cs, ce);
+                      const p = avcC[1].toString(16).padStart(2, '0');
+                      const c = avcC[2].toString(16).padStart(2, '0');
+                      const l = avcC[3].toString(16).padStart(2, '0');
+                      codec = 'avc1.' + p + c + l;
+                    }
+                  });
+                }
+              });
+            } else if (bt === 'stts') {
+              const cnt = dv.getUint32(bs + 4);
+              for (let i = 0; i < cnt; i++) {
+                stts.push({ count: dv.getUint32(bs + 8 + i * 8), delta: dv.getUint32(bs + 12 + i * 8) });
+              }
+            } else if (bt === 'ctts') {
+              const ver = bytes[bs];
+              const cnt = dv.getUint32(bs + 4);
+              for (let i = 0; i < cnt; i++) {
+                const count = dv.getUint32(bs + 8 + i * 8);
+                const off = ver === 0 ? dv.getUint32(bs + 12 + i * 8) : dv.getInt32(bs + 12 + i * 8);
+                ctts.push({ count, off });
+              }
+            } else if (bt === 'stsz') {
+              stszUniform = dv.getUint32(bs + 4);
+              sampleCount = dv.getUint32(bs + 8);
+              if (stszUniform === 0) {
+                for (let i = 0; i < sampleCount; i++) stsz.push(dv.getUint32(bs + 12 + i * 4));
+              }
+            } else if (bt === 'stsc') {
+              const cnt = dv.getUint32(bs + 4);
+              for (let i = 0; i < cnt; i++) {
+                stsc.push({ firstChunk: dv.getUint32(bs + 8 + i * 12), samplesPerChunk: dv.getUint32(bs + 12 + i * 12) });
+              }
+            } else if (bt === 'stco') {
+              const cnt = dv.getUint32(bs + 4);
+              for (let i = 0; i < cnt; i++) chunkOffsets.push(dv.getUint32(bs + 8 + i * 4));
+            } else if (bt === 'co64') {
+              const cnt = dv.getUint32(bs + 4);
+              for (let i = 0; i < cnt; i++) chunkOffsets.push(Number(dv.getBigUint64(bs + 8 + i * 8)));
+            } else if (bt === 'stss') {
+              const cnt = dv.getUint32(bs + 4);
+              keyframes = new Set();
+              for (let i = 0; i < cnt; i++) keyframes.add(dv.getUint32(bs + 8 + i * 4) - 1);
+            }
+          });
+        }
+
+        walk(ts, te);
+        if (avcC && sampleCount > 0 && chunkOffsets.length > 0) {
+          const samples = [];
+          let dts = 0;
+          let sttsIdx = 0, sttsRem = stts[0]?.count || 0;
+          let cttsIdx = 0, cttsRem = ctts[0]?.count || 0;
+          let scIdx = 0;
+          let sampleIdx = 0;
+
+          for (let c = 0; c < chunkOffsets.length && sampleIdx < sampleCount; c++) {
+            const chunkNum = c + 1;
+            while (scIdx + 1 < stsc.length && stsc[scIdx + 1].firstChunk <= chunkNum) scIdx++;
+            const spc = stsc[scIdx].samplesPerChunk;
+            let offset = chunkOffsets[c];
+
+            for (let j = 0; j < spc && sampleIdx < sampleCount; j++) {
+              const size = stszUniform || stsz[sampleIdx];
+              while (sttsRem === 0 && sttsIdx + 1 < stts.length) {
+                sttsIdx++;
+                sttsRem = stts[sttsIdx].count;
+              }
+              const dur = stts[sttsIdx]?.delta || 0;
+              if (sttsRem > 0) sttsRem--;
+
+              let ctsOff = 0;
+              if (ctts.length) {
+                while (cttsRem === 0 && cttsIdx + 1 < ctts.length) {
+                  cttsIdx++;
+                  cttsRem = ctts[cttsIdx].count;
+                }
+                ctsOff = ctts[cttsIdx]?.off || 0;
+                if (cttsRem > 0) cttsRem--;
+              }
+
+              samples.push({
+                offset,
+                size,
+                ptsUs: Math.round(((dts + ctsOff) / timescale) * 1e6),
+                durUs: Math.round((dur / timescale) * 1e6),
+                isKey: keyframes ? keyframes.has(sampleIdx) : sampleIdx === 0
+              });
+              offset += size;
+              dts += dur;
+              sampleIdx++;
+            }
+          }
+          result = { codec, avcC, samples };
+        }
+      });
+
+      if (!result) throw new Error('No H.264 video track found');
+      return result;
     }
 
-    let moovStart = 0, moovEnd = 0;
-    iterBoxes(0, buffer.byteLength, (type, s, e) => {
-      if (type === 'moov') { moovStart = s; moovEnd = e; }
-    });
-    if (!moovEnd) throw new Error('No moov box');
+    self.onmessage = async (e) => {
+      const { reqId, idx, buf, stride, skipAlready } = e.data;
+      try {
+        if (typeof VideoDecoder === 'undefined') throw new Error('No WebCodecs');
+        let entry = rawCache.get(idx);
+        if (!entry) {
+          if (!buf) throw new Error('Missing MP4 buffer');
+          const parsed = parseMP4(buf);
+          const sup = await VideoDecoder.isConfigSupported({ codec: parsed.codec, description: parsed.avcC });
+          if (!sup.supported) throw new Error('Codec unsupported');
+          entry = { buf, ...parsed };
+          rawCache.set(idx, entry);
+        }
 
-    let result = null;
-    iterBoxes(moovStart, moovEnd, (type, ts, te) => {
-      if (type !== 'trak' || result) return;
-      let timescale = 1000;
-      let avcC = null;
-      let codec = '';
-      let stts = [];
-      let ctts = [];
-      let stsz = [];
-      let stszUniform = 0;
-      let sampleCount = 0;
-      let stsc = [];
-      let chunkOffsets = [];
-      let keyframes = null;
+        const total = entry.samples.length;
+        const pms = [];
+        const out = [];
+        let seq = 0;
 
-      function walk(s, e) {
-        iterBoxes(s, e, (bt, bs, be) => {
-          if (bt === 'mdia' || bt === 'minf' || bt === 'stbl') {
-            walk(bs, be);
-          } else if (bt === 'mdhd') {
-            const ver = bytes[bs];
-            timescale = ver === 1 ? dv.getUint32(bs + 20) : dv.getUint32(bs + 12);
-          } else if (bt === 'stsd') {
-            iterBoxes(bs + 8, be, (et, es, ee) => {
-              if (et === 'avc1' || et === 'avc3') {
-                iterBoxes(es + 78, ee, (ct, cs, ce) => {
-                  if (ct === 'avcC') {
-                    avcC = bytes.slice(cs, ce);
-                    const p = avcC[1].toString(16).padStart(2, '0');
-                    const c = avcC[2].toString(16).padStart(2, '0');
-                    const l = avcC[3].toString(16).padStart(2, '0');
-                    codec = 'avc1.' + p + c + l;
-                  }
-                });
-              }
-            });
-          } else if (bt === 'stts') {
-            const cnt = dv.getUint32(bs + 4);
-            for (let i = 0; i < cnt; i++) {
-              stts.push({
-                count: dv.getUint32(bs + 8 + i * 8),
-                delta: dv.getUint32(bs + 12 + i * 8)
-              });
+        const decoder = new VideoDecoder({
+          output(frame) {
+            const n = seq++;
+            const ts = frame.timestamp;
+            const keep = (stride <= 1 || n % stride === 0 || n === total - 1);
+            const already = skipAlready && (n % skipAlready === 0 || n === total - 1);
+            if (keep && !already) {
+              pms.push(createImageBitmap(frame).then((bmp) => out.push({ n, ts, bmp })));
             }
-          } else if (bt === 'ctts') {
-            const ver = bytes[bs];
-            const cnt = dv.getUint32(bs + 4);
-            for (let i = 0; i < cnt; i++) {
-              const count = dv.getUint32(bs + 8 + i * 8);
-              const off = ver === 0 ? dv.getUint32(bs + 12 + i * 8) : dv.getInt32(bs + 12 + i * 8);
-              ctts.push({ count, off });
-            }
-          } else if (bt === 'stsz') {
-            stszUniform = dv.getUint32(bs + 4);
-            sampleCount = dv.getUint32(bs + 8);
-            if (stszUniform === 0) {
-              for (let i = 0; i < sampleCount; i++) {
-                stsz.push(dv.getUint32(bs + 12 + i * 4));
-              }
-            }
-          } else if (bt === 'stsc') {
-            const cnt = dv.getUint32(bs + 4);
-            for (let i = 0; i < cnt; i++) {
-              stsc.push({
-                firstChunk: dv.getUint32(bs + 8 + i * 12),
-                samplesPerChunk: dv.getUint32(bs + 12 + i * 12)
-              });
-            }
-          } else if (bt === 'stco') {
-            const cnt = dv.getUint32(bs + 4);
-            for (let i = 0; i < cnt; i++) {
-              chunkOffsets.push(dv.getUint32(bs + 8 + i * 4));
-            }
-          } else if (bt === 'co64') {
-            const cnt = dv.getUint32(bs + 4);
-            for (let i = 0; i < cnt; i++) {
-              chunkOffsets.push(Number(dv.getBigUint64(bs + 8 + i * 8)));
-            }
-          } else if (bt === 'stss') {
-            const cnt = dv.getUint32(bs + 4);
-            keyframes = new Set();
-            for (let i = 0; i < cnt; i++) {
-              keyframes.add(dv.getUint32(bs + 8 + i * 4) - 1);
-            }
+            frame.close();
+          },
+          error(err) {
+            throw err;
           }
         });
-      }
 
-      walk(ts, te);
-      if (avcC && sampleCount > 0 && chunkOffsets.length > 0) {
-        const samples = [];
-        let dts = 0;
-        let sttsIdx = 0, sttsRem = stts[0]?.count || 0;
-        let cttsIdx = 0, cttsRem = ctts[0]?.count || 0;
-        let scIdx = 0;
-        let sampleIdx = 0;
-
-        for (let c = 0; c < chunkOffsets.length && sampleIdx < sampleCount; c++) {
-          const chunkNum = c + 1;
-          while (scIdx + 1 < stsc.length && stsc[scIdx + 1].firstChunk <= chunkNum) {
-            scIdx++;
-          }
-          const spc = stsc[scIdx].samplesPerChunk;
-          let offset = chunkOffsets[c];
-
-          for (let j = 0; j < spc && sampleIdx < sampleCount; j++) {
-            const size = stszUniform || stsz[sampleIdx];
-            while (sttsRem === 0 && sttsIdx + 1 < stts.length) {
-              sttsIdx++;
-              sttsRem = stts[sttsIdx].count;
-            }
-            const dur = stts[sttsIdx]?.delta || 0;
-            if (sttsRem > 0) sttsRem--;
-
-            let ctsOff = 0;
-            if (ctts.length) {
-              while (cttsRem === 0 && cttsIdx + 1 < ctts.length) {
-                cttsIdx++;
-                cttsRem = ctts[cttsIdx].count;
-              }
-              ctsOff = ctts[cttsIdx]?.off || 0;
-              if (cttsRem > 0) cttsRem--;
-            }
-
-            const ptsUs = Math.round(((dts + ctsOff) / timescale) * 1e6);
-            const durUs = Math.round((dur / timescale) * 1e6);
-            const isKey = keyframes ? keyframes.has(sampleIdx) : sampleIdx === 0;
-
-            samples.push({ offset, size, ptsUs, durUs, isKey });
-            offset += size;
-            dts += dur;
-            sampleIdx++;
-          }
+        decoder.configure({ codec: entry.codec, description: entry.avcC });
+        for (const s of entry.samples) {
+          decoder.decode(new EncodedVideoChunk({
+            type: s.isKey ? 'key' : 'delta',
+            timestamp: s.ptsUs,
+            duration: s.durUs,
+            data: new Uint8Array(entry.buf, s.offset, s.size)
+          }));
         }
-        result = { codec, avcC, samples };
-      }
-    });
+        await decoder.flush();
+        decoder.close();
+        await Promise.all(pms);
 
-    if (!result) throw new Error('No H.264 video track found');
-    return result;
+        out.sort((a, b) => a.ts - b.ts);
+        const transfer = out.map((o) => o.bmp);
+        self.postMessage({ reqId, idx, ok: true, total, frames: out }, transfer);
+      } catch (err) {
+        self.postMessage({ reqId, idx, ok: false, error: String(err) });
+      }
+    };
+  `;
+
+  let workerUrl = null;
+  const decodeWorkers = [null, null];
+  let workerReqSeq = 0;
+  const workerPending = new Map();
+
+  function getWorker(slot) {
+    const s = slot % decodeWorkers.length;
+    if (decodeWorkers[s]) return decodeWorkers[s];
+    if (!workerUrl) {
+      workerUrl = URL.createObjectURL(new Blob([WORKER_CODE], { type: 'application/javascript' }));
+    }
+    const w = new Worker(workerUrl);
+    w.onmessage = (ev) => {
+      const msg = ev.data;
+      const p = workerPending.get(msg.reqId);
+      if (p) {
+        workerPending.delete(msg.reqId);
+        p(msg);
+      }
+    };
+    decodeWorkers[s] = w;
+    return w;
   }
 
-  async function buildCacheWebCodecs(clip) {
-    if (typeof VideoDecoder === 'undefined') throw new Error('No WebCodecs');
-    const res = await fetch(clip.url, { mode: clip.cors });
-    if (!res.ok) throw new Error('Video fetch failed');
-    const buf = await res.arrayBuffer();
-    const { codec, avcC, samples } = parseMP4(buf);
-
-    const config = { codec, description: avcC };
-    const sup = await VideoDecoder.isConfigSupported(config);
-    if (!sup.supported) throw new Error('Codec unsupported');
-
-    const off = document.createElement('canvas');
-    off.width = 1280;
-    off.height = 720;
-    const offCtx = off.getContext('2d');
-    const blobPromises = [];
-    const outFrames = [];
-
-    const decoder = new VideoDecoder({
-      output(frame) {
-        const ts = frame.timestamp;
-        offCtx.drawImage(frame, 0, 0, 1280, 720);
-        frame.close();
-        blobPromises.push(new Promise((resBlob) => {
-          off.toBlob((blob) => {
-            if (blob) outFrames.push({ blob, ts });
-            resBlob();
-          }, 'image/jpeg', 0.86);
-        }));
-      },
-      error(err) {
-        throw err;
-      }
+  function runWorkerJob(payload, transfer = []) {
+    return new Promise((resolve) => {
+      const reqId = ++workerReqSeq;
+      workerPending.set(reqId, resolve);
+      getWorker(payload.idx).postMessage({ reqId, ...payload }, transfer);
     });
-
-    decoder.configure(config);
-    for (const s of samples) {
-      decoder.decode(new EncodedVideoChunk({
-        type: s.isKey ? 'key' : 'delta',
-        timestamp: s.ptsUs,
-        duration: s.durUs,
-        data: new Uint8Array(buf, s.offset, s.size)
-      }));
-    }
-    await decoder.flush();
-    decoder.close();
-    await Promise.all(blobPromises);
-    outFrames.sort((a, b) => a.ts - b.ts);
-    clip.frames = outFrames;
   }
 
   function buildCacheFallback(clip) {
@@ -1989,12 +2039,17 @@ header {
       off.width = 1280;
       off.height = 720;
       const offCtx = off.getContext('2d');
-      const blobPromises = [];
-      const outFrames = [];
+      const pms = [];
+      const out = [];
+      let seq = 0;
 
       const cleanup = () => {
-        outFrames.sort((a, b) => a.ts - b.ts);
-        clip.frames = outFrames;
+        out.sort((a, b) => a.ts - b.ts);
+        clip.totalFrames = out.length;
+        out.forEach((f, idx) => clip.bitmaps.set(idx, f.bmp));
+        clip.fullDecoded = true;
+        clip.strideDecoded = true;
+        clip.ready = clip.bitmaps.size > 15;
         vid.remove();
         resolve();
       };
@@ -2008,18 +2063,14 @@ header {
       const grab = (_now, meta) => {
         if (vid.ended || vid.paused) return;
         const ts = Math.round(meta.mediaTime * 1e6);
+        const n = seq++;
         offCtx.drawImage(vid, 0, 0, 1280, 720);
-        blobPromises.push(new Promise((resBlob) => {
-          off.toBlob((blob) => {
-            if (blob) outFrames.push({ blob, ts });
-            resBlob();
-          }, 'image/jpeg', 0.86);
-        }));
+        pms.push(createImageBitmap(off).then((bmp) => out.push({ n, ts, bmp })));
         vid.requestVideoFrameCallback(grab);
       };
 
       vid.addEventListener('ended', async () => {
-        await Promise.all(blobPromises);
+        await Promise.all(pms);
         cleanup();
       }, { once: true });
 
@@ -2029,105 +2080,142 @@ header {
     });
   }
 
-  function loadClip(clipIdx) {
+  function applyDecodedFrames(clip, total, decodedFrames, strideUsed, mp4Blob) {
+    clip.totalFrames = total;
+    // Remap sequential index by PTS if needed; stride <= 1 delivers every frame
+    if (strideUsed <= 1 && !clip.strideDecoded) {
+      decodedFrames.forEach((f, i) => clip.bitmaps.set(i, f.bmp));
+    } else {
+      decodedFrames.forEach((f) => clip.bitmaps.set(f.n, f.bmp));
+    }
+    if (mp4Blob && !clip.mp4Url) {
+      clip.mp4Url = URL.createObjectURL(mp4Blob);
+    }
+    clip.fetched = true;
+    clip.strideDecoded = true;
+    if (strideUsed <= 1) clip.fullDecoded = true;
+    clip.ready = clip.bitmaps.size > 15;
+  }
+
+  function loadClip(clipIdx, stride = 1) {
     const clip = clips[clipIdx];
     if (!clip) return Promise.resolve();
-    if (clip.ready) return Promise.resolve();
-    if (clip.loading) return clip.loading;
+    if (clip.fullDecoded) return Promise.resolve();
+    if (stride > 1 && clip.strideDecoded) return Promise.resolve();
+    if (clip.loading && stride > 1) return clip.loading;
+    if (clip.upgrading) return clip.upgrading;
 
-    clip.loading = (async () => {
-      try {
-        await buildCacheWebCodecs(clip);
-        if (clip.frames.length <= 20) {
-          clip.frames = [];
-          await buildCacheFallback(clip);
+    const job = (async () => {
+      if (clip.loading) await clip.loading;
+      if (clip.fullDecoded) return;
+      if (stride > 1 && clip.strideDecoded) return;
+
+      const skipAlready = clip.strideDecoded && stride <= 1 ? STRIDE_STEP : 0;
+      let buf = null;
+      const transfer = [];
+      if (!clip.fetched) {
+        try {
+          const r = await fetch(clip.url, { mode: clip.cors });
+          if (r.ok) {
+            buf = await r.arrayBuffer();
+            if (!clip.mp4Url) {
+              clip.mp4Url = URL.createObjectURL(new Blob([buf], { type: 'video/mp4' }));
+            }
+            clip.fetched = true;
+            transfer.push(buf);
+          }
+        } catch {
+          // Will fall back below
         }
-      } catch {
-        clip.frames = [];
-        await buildCacheFallback(clip);
       }
-      clip.ready = clip.frames.length > 20;
-      if (clip.ready) {
-        // Warm edge frames for instant transition start
-        queueDecode(clip.idx, 0);
-        queueDecode(clip.idx, clip.frames.length - 1);
+
+      const res = buf || clip.fetched
+        ? await runWorkerJob({ idx: clip.idx, buf, stride, skipAlready }, transfer)
+        : { ok: false };
+
+      if (res.ok) {
+        applyDecodedFrames(clip, res.total, res.frames, stride, null);
+      } else if (!clip.ready) {
+        await buildCacheFallback(clip);
       }
     })();
 
-    return clip.loading;
-  }
+    if (stride > 1) clip.loading = job;
+    else clip.upgrading = job;
 
-  setTimeout(async () => {
-    await loadClip(0);
-    await Promise.all([loadClip(1), loadClip(2)]);
-    await Promise.all([loadClip(3), loadClip(4)]);
-  }, 1200);
-
-  function queueDecode(clipIdx, frameIdx) {
-    const clip = clips[clipIdx];
-    if (!clip || frameIdx < 0 || frameIdx >= clip.frames.length) return;
-    const key = clipIdx + ':' + frameIdx;
-    if (bitmaps.has(key) || inFlight >= 4) return;
-    inFlight++;
-    createImageBitmap(clip.frames[frameIdx].blob).then((bmp) => {
-      inFlight--;
-      bitmaps.set(key, bmp);
-      if (key === lastClipKey) {
-        camCtx.drawImage(bmp, 0, 0, 1280, 720);
-      }
-      if (bitmaps.size > 24) {
-        for (const [bk, oldBmp] of bitmaps) {
-          const [bClipStr, bIdxStr] = bk.split(':');
-          const bClip = Number(bClipStr);
-          const bIdx = Number(bIdxStr);
-          if (bClip !== lastClipIdx || Math.abs(bIdx - lastTargetIdx) > 10) {
-            oldBmp.close();
-            bitmaps.delete(bk);
-          }
-          if (bitmaps.size <= 24) break;
-        }
-      }
-    }).catch(() => {
-      inFlight--;
+    return job.finally(() => {
+      if (stride > 1) clip.loading = null;
+      else clip.upgrading = null;
     });
   }
 
-  function drawClipFrame(clipIdx, pRaw, dir) {
+  function releaseNonStrideFrames(clipIdx) {
     const clip = clips[clipIdx];
-    if (!clip || !clip.frames.length) return;
-    const n = clip.frames.length;
-    const p = Math.max(0, Math.min(1, pRaw));
-    const idx = Math.max(0, Math.min(n - 1, Math.round(p * (n - 1))));
-    lastClipIdx = clipIdx;
-    lastTargetIdx = idx;
-    lastClipKey = clipIdx + ':' + idx;
-
-    for (let step = 0; step <= 6; step++) {
-      const k = idx + step * dir;
-      if (k < 0 || k >= n) break;
-      queueDecode(clipIdx, k);
-    }
-
-    let drawn = false;
-    for (let step = 0; step < n; step++) {
-      const k = idx - step * dir;
-      if (k < 0 || k >= n) break;
-      const bmp = bitmaps.get(clipIdx + ':' + k);
-      if (bmp) {
-        camCtx.drawImage(bmp, 0, 0, 1280, 720);
-        drawn = true;
-        break;
+    if (!clip || !clip.fullDecoded) return;
+    const last = clip.totalFrames - 1;
+    for (const [fIdx, bmp] of clip.bitmaps) {
+      if (fIdx % STRIDE_STEP !== 0 && fIdx !== last) {
+        bmp.close();
+        clip.bitmaps.delete(fIdx);
       }
     }
-    if (!drawn) {
-      for (let step = 1; step < n; step++) {
-        const k = idx + step * dir;
-        if (k < 0 || k >= n) break;
-        const bmp = bitmaps.get(clipIdx + ':' + k);
-        if (bmp) {
-          camCtx.drawImage(bmp, 0, 0, 1280, 720);
-          break;
-        }
+    clip.fullDecoded = false;
+  }
+
+  function warmAdjacentClips(activeState) {
+    if (reducedMotion || isCompactDevice) return;
+    const keepFull = new Set();
+    if (activeState < clips.length) keepFull.add(activeState);
+    if (activeState - 1 >= 0) keepFull.add(activeState - 1);
+
+    clips.forEach((c) => {
+      if (!keepFull.has(c.idx) && c.fullDecoded) {
+        releaseNonStrideFrames(c.idx);
+      }
+    });
+    keepFull.forEach((idx) => {
+      if (!clips[idx].fullDecoded) {
+        loadClip(idx, 1);
+      }
+    });
+  }
+
+  // Start preloading ALL 5 transition clips immediately on page load (parallel fetch + WebCodecs)
+  (async () => {
+    const firstStride = isCompactDevice ? STRIDE_STEP : 1;
+    await Promise.all([
+      loadClip(0, firstStride),
+      loadClip(1, firstStride),
+      loadClip(2, STRIDE_STEP),
+      loadClip(3, STRIDE_STEP),
+      loadClip(4, STRIDE_STEP)
+    ]);
+  })();
+
+  function drawClipFrame(clipIdx, pRaw, dir) {
+    const clip = clips[clipIdx];
+    if (!clip || !clip.bitmaps.size) return;
+    const n = clip.totalFrames || clip.bitmaps.size;
+    const p = Math.max(0, Math.min(1, pRaw));
+    const idx = Math.max(0, Math.min(n - 1, Math.round(p * (n - 1))));
+
+    const exact = clip.bitmaps.get(idx);
+    if (exact) {
+      camCtx.drawImage(exact, 0, 0, 1280, 720);
+      return;
+    }
+
+    // Nearest already-decoded frame in direction of travel (stride fallback)
+    for (let step = 1; step < n; step++) {
+      const kBack = idx - step * dir;
+      if (kBack >= 0 && kBack < n) {
+        const bmp = clip.bitmaps.get(kBack);
+        if (bmp) { camCtx.drawImage(bmp, 0, 0, 1280, 720); return; }
+      }
+      const kFwd = idx + step * dir;
+      if (kFwd >= 0 && kFwd < n) {
+        const bmp = clip.bitmaps.get(kFwd);
+        if (bmp) { camCtx.drawImage(bmp, 0, 0, 1280, 720); return; }
       }
     }
   }
@@ -2289,64 +2377,48 @@ header {
 
     // Prioritize loading any uncached clips needed for this transition
     segs.forEach((idx) => {
-      if (!clipReady(idx)) loadClip(idx);
+      if (!clipReady(idx)) loadClip(idx, segs.length === 1 ? 1 : STRIDE_STEP);
     });
 
-    if (chainReady(segs)) {
-      const dir = forward ? 1 : -1;
-      const drawChain = (eased) => {
-        const total = segs.length;
-        const pos = Math.max(0, Math.min(total, eased * total));
-        const segIndex = Math.min(total - 1, Math.floor(pos));
-        const localFrac = pos - segIndex;
-        const clipIdx = segs[segIndex];
-        const clipP = forward ? localFrac : (1 - localFrac);
-        drawClipFrame(clipIdx, clipP, dir);
-      };
+    const dir = forward ? 1 : -1;
+    const drawChain = (eased) => {
+      const total = segs.length;
+      const pos = Math.max(0, Math.min(total, eased * total));
+      const segIndex = Math.min(total - 1, Math.floor(pos));
+      const localFrac = pos - segIndex;
+      const clipIdx = segs[segIndex];
+      const clipP = forward ? localFrac : (1 - localFrac);
+      drawClipFrame(clipIdx, clipP, dir);
+    };
 
-      camTimer = later(() => {
-        stage.classList.add('cam-on');
-        drawChain(0);
-        const t0 = performance.now();
-        const tick = (now) => {
-          const x = Math.max(0, Math.min(1, (now - t0) / duration));
-          const eased = 1 - Math.pow(1 - x, 3);
-          drawChain(eased);
-          if (x < 1) {
-            camRaf = requestAnimationFrame(tick);
-          } else {
-            syncPlatesTo(toIdx);
-            stage.classList.remove('cam-on');
-          }
-        };
-        camRaf = requestAnimationFrame(tick);
-      }, delay);
-      return;
-    }
-
-    // Fallback when clips are still decoding or Hero <-> Section 2 crossfade
-    if ((fromIdx === 0 && toIdx === 1) || (fromIdx === 1 && toIdx === 0)) {
-      const s2PlateAnim = anim(s2Plate, [
-        { opacity: toIdx === 1 ? 0 : 1 },
-        { opacity: toIdx === 1 ? 1 : 0 }
-      ], { delay, duration, easing: COUT });
-      s2PlateAnim.onfinish = () => {
-        try { s2PlateAnim.cancel(); } catch {}
-        activeAnims = activeAnims.filter((a) => a !== s2PlateAnim);
-        syncPlatesTo(toIdx);
-      };
-      return;
-    }
-
-    // Procedural 60fps camera-move dolly fallback while clips finish caching
+    // Wait until camera actually starts (after `delay`) to decide between MP4 cache vs dolly fallback,
+    // giving an extra 200-550ms window for in-flight fetches to complete seamlessly.
     camTimer = later(() => {
+      const useCache = chainReady(segs);
+      if (!useCache && ((fromIdx === 0 && toIdx === 1) || (fromIdx === 1 && toIdx === 0))) {
+        const s2PlateAnim = anim(s2Plate, [
+          { opacity: toIdx === 1 ? 0 : 1 },
+          { opacity: toIdx === 1 ? 1 : 0 }
+        ], { delay: 0, duration, easing: COUT });
+        s2PlateAnim.onfinish = () => {
+          try { s2PlateAnim.cancel(); } catch {}
+          activeAnims = activeAnims.filter((a) => a !== s2PlateAnim);
+          syncPlatesTo(toIdx);
+        };
+        return;
+      }
+
       stage.classList.add('cam-on');
-      renderCameraDolly(fromIdx, toIdx, 0);
+      const renderAt = (eased) => {
+        if (chainReady(segs)) drawChain(eased);
+        else renderCameraDolly(fromIdx, toIdx, eased);
+      };
+      renderAt(0);
       const t0 = performance.now();
       const tick = (now) => {
         const x = Math.max(0, Math.min(1, (now - t0) / duration));
         const eased = 1 - Math.pow(1 - x, 3);
-        renderCameraDolly(fromIdx, toIdx, eased);
+        renderAt(eased);
         if (x < 1) {
           camRaf = requestAnimationFrame(tick);
         } else {
@@ -2595,6 +2667,7 @@ header {
         activeAnims = [];
         clearInlineOn([h1Title, h1Body, videoCard, playSvg, moundL, moundR, ...letters, ...captionRows, ...inEls]);
       }
+      warmAdjacentClips(target);
       locked = false;
     }, 2300);
   }
@@ -2675,10 +2748,16 @@ header {
   function loadFilmChapter(idx, autoPlay) {
     filmIndex = (idx + CLIP_SOURCES.length) % CLIP_SOURCES.length;
     const item = CLIP_SOURCES[filmIndex];
+    const cached = clips[filmIndex];
     filmChapter.textContent = item.label;
-    if (item.cors === 'cors') filmVideo.crossOrigin = 'anonymous';
-    else filmVideo.removeAttribute('crossorigin');
-    filmVideo.src = item.url;
+    if (cached && cached.mp4Url) {
+      filmVideo.removeAttribute('crossorigin');
+      filmVideo.src = cached.mp4Url;
+    } else {
+      if (item.cors === 'cors') filmVideo.crossOrigin = 'anonymous';
+      else filmVideo.removeAttribute('crossorigin');
+      filmVideo.src = item.url;
+    }
     filmVideo.currentTime = 0;
     filmFill.style.width = '0%';
     if (autoPlay) {
